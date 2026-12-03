@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.asynchttpclient.proxy.ProxyServer;
@@ -65,6 +66,14 @@ public final class StreamPersistedEventsIT extends IntegrationTest {
     private static final int TOTAL_COUNTER_UPDATES = 100;
     private static final DittoProtocolAdapter DITTO_PROTOCOL_ADAPTER = DittoProtocolAdapter.newInstance();
     private static final long LATCH_TIMEOUT_SECONDS = 10;
+
+    /**
+     * Historical events are demanded in chunks smaller than the gateway's WebSocket publisher buffer
+     * ({@code WS_PUBLISHER_BACKPRESSURE=20} in the docker-compose setup): the gateway drops events which do not fit
+     * into that buffer, so demanding all events at once lets events go missing when the client is slower than the
+     * stream.
+     */
+    private static final int DEMAND_CHUNK_SIZE = 10;
 
     private ThingsWebsocketClient client;
     private ThingsWebsocketClient client2;
@@ -227,6 +236,12 @@ public final class StreamPersistedEventsIT extends IntegrationTest {
                 additionalHttpHeaders, proxyServer, ThingsWebsocketClient.AuthMethod.HEADER);
     }
 
+    private static void requestNextChunk(final ThingsWebsocketClient wsClient, final ThingId thingId,
+            final String subscriptionId) {
+        wsClient.send(RequestFromStreamingSubscription.of(thingId, JsonPointer.empty(), subscriptionId,
+                DEMAND_CHUNK_SIZE, DittoHeaders.empty()));
+    }
+
     @Test
     public void subscribeForAllPersistedEvents() throws Exception {
 
@@ -234,17 +249,12 @@ public final class StreamPersistedEventsIT extends IntegrationTest {
         final CountDownLatch protocolLatch = new CountDownLatch(2);
         final CountDownLatch nextLatch = new CountDownLatch(1 + TOTAL_COUNTER_UPDATES); // +1 for the created event
         final AtomicReference<String> subscriptionId = new AtomicReference<>();
+        final AtomicInteger receivedEvents = new AtomicInteger();
         client.onSignal(event -> {
             LOGGER.info("Got event {}", event);
             if (event instanceof StreamingSubscriptionCreated subscriptionCreated) {
                 subscriptionId.set(subscriptionCreated.getSubscriptionId());
-                client.send(RequestFromStreamingSubscription.of(
-                        thing.getEntityId().orElseThrow(),
-                        JsonPointer.empty(),
-                        subscriptionCreated.getSubscriptionId(),
-                        TOTAL_COUNTER_UPDATES + 1,
-                        DittoHeaders.empty()
-                ));
+                requestNextChunk(client, thing.getEntityId().orElseThrow(), subscriptionCreated.getSubscriptionId());
                 protocolLatch.countDown();
             } else if (event instanceof StreamingSubscriptionHasNext subscriptionHasNext) {
                 final JsonValue item = subscriptionHasNext.getItem();
@@ -270,6 +280,9 @@ public final class StreamPersistedEventsIT extends IntegrationTest {
                             .isEqualTo(JsonValue.of(thingEvent.getRevision() - 1));
                 }
                 nextLatch.countDown();
+                if (receivedEvents.incrementAndGet() % DEMAND_CHUNK_SIZE == 0) {
+                    requestNextChunk(client, thing.getEntityId().orElseThrow(), subscriptionId.get());
+                }
             } else if (event instanceof StreamingSubscriptionComplete streamingSubscriptionComplete) {
                 assertThat(streamingSubscriptionComplete.getSubscriptionId())
                         .isEqualTo(subscriptionId.get());
@@ -297,17 +310,12 @@ public final class StreamPersistedEventsIT extends IntegrationTest {
         final int filteredExpectedUpdates = TOTAL_COUNTER_UPDATES / 2;
         final CountDownLatch nextLatch = new CountDownLatch(filteredExpectedUpdates);
         final AtomicReference<String> subscriptionId = new AtomicReference<>();
+        final AtomicInteger receivedEvents = new AtomicInteger();
         client.onSignal(event -> {
             LOGGER.info("Got event {}", event);
             if (event instanceof StreamingSubscriptionCreated subscriptionCreated) {
                 subscriptionId.set(subscriptionCreated.getSubscriptionId());
-                client.send(RequestFromStreamingSubscription.of(
-                        thing.getEntityId().orElseThrow(),
-                        JsonPointer.empty(),
-                        subscriptionCreated.getSubscriptionId(),
-                        TOTAL_COUNTER_UPDATES + 1,
-                        DittoHeaders.empty()
-                ));
+                requestNextChunk(client, thing.getEntityId().orElseThrow(), subscriptionCreated.getSubscriptionId());
                 protocolLatch.countDown();
             } else if (event instanceof StreamingSubscriptionHasNext subscriptionHasNext) {
                 final JsonValue item = subscriptionHasNext.getItem();
@@ -325,6 +333,9 @@ public final class StreamPersistedEventsIT extends IntegrationTest {
                 assertThat(attributeModified.getAttributeValue())
                         .isEqualTo(JsonValue.of(thingEvent.getRevision() - 1));
                 nextLatch.countDown();
+                if (receivedEvents.incrementAndGet() % DEMAND_CHUNK_SIZE == 0) {
+                    requestNextChunk(client, thing.getEntityId().orElseThrow(), subscriptionId.get());
+                }
             } else if (event instanceof StreamingSubscriptionComplete streamingSubscriptionComplete) {
                 assertThat(streamingSubscriptionComplete.getSubscriptionId())
                         .isEqualTo(subscriptionId.get());

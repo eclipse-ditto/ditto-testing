@@ -12,6 +12,12 @@
  */
 package org.eclipse.ditto.testing.system.things.rest;
 
+import java.time.Duration;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
+
+import org.awaitility.Awaitility;
 import org.eclipse.ditto.base.model.common.HttpStatus;
 import org.eclipse.ditto.base.model.json.JsonSchemaVersion;
 import org.eclipse.ditto.json.JsonFactory;
@@ -23,6 +29,7 @@ import org.eclipse.ditto.policies.model.PoliciesResourceType;
 import org.eclipse.ditto.policies.model.Policy;
 import org.eclipse.ditto.policies.model.Subject;
 import org.eclipse.ditto.policies.model.SubjectIssuer;
+import org.eclipse.ditto.testing.common.CommonTestConfig;
 import org.eclipse.ditto.testing.common.IntegrationTest;
 import org.eclipse.ditto.testing.common.TestConstants;
 import org.eclipse.ditto.testing.common.client.BasicAuth;
@@ -417,6 +424,96 @@ public final class MigrateThingDefinitionIT extends IntegrationTest {
         postMigrateDefinition(testThingId, invalidPayload.toString(), false)
                 .expectingHttpStatus(HttpStatus.BAD_REQUEST)
                 .fire();
+    }
+
+    @Test
+    public void test8_DefinitionChangeIsOnlyAllowedViaMigrationWhenForbidden() {
+        final String scopeId = "migrate-thing-definition-it-" + UUID.randomUUID();
+        final String definition = THING_DEFINITION_URL + "?scope=" + scopeId;
+        final String onlyViaMigration = "only allowed via 'migrateDefinition'";
+        final String configUrl = CommonTestConfig.getInstance().getDevopsUrl("/devops/wot/config");
+        final String dynamicConfigUrl = configUrl + "/dynamicConfigs/" + scopeId;
+        final boolean configExisted = get(configUrl)
+                .withDevopsAuth()
+                .expectingHttpStatus(HttpStatus.OK, HttpStatus.NOT_FOUND)
+                .fire()
+                .getStatusCode() == HttpStatus.OK.getCode();
+        put(dynamicConfigUrl, JsonFactory.newObjectBuilder()
+                .set("scope-id", scopeId)
+                .set("validation-context", JsonFactory.newObjectBuilder()
+                        .set("thing-definition-patterns", JsonFactory.newArrayBuilder()
+                                .add("^" + Pattern.quote(definition) + "$")
+                                .build())
+                        .build())
+                .set("config-overrides", JsonFactory.newObjectBuilder()
+                        .set("thing", JsonFactory.newObjectBuilder()
+                                .set("forbid", JsonFactory.newObjectBuilder()
+                                        .set("thing-definition-change-outside-migration", true)
+                                        .build())
+                                .build())
+                        .build())
+                .build()
+                .toString())
+                .withDevopsAuth()
+                .expectingHttpStatus(HttpStatus.CREATED, HttpStatus.NO_CONTENT)
+                .fire();
+        try {
+            Awaitility.await()
+                    .pollInterval(500, TimeUnit.MILLISECONDS)
+                    .atMost(Duration.ofSeconds(30))
+                    .until(() -> putDefinition(TestConstants.API_V_2, createThingWithDefinition(definition),
+                            JsonValue.of(THING_DEFINITION_URL).toString()).fire().getStatusCode() ==
+                            HttpStatus.BAD_REQUEST.getCode());
+            final ThingId thingId = createThingWithDefinition(definition);
+
+            patchThing(thingId, JsonPointer.of("definition"), JsonValue.of(THING_DEFINITION_URL))
+                    .expectingHttpStatus(HttpStatus.BAD_REQUEST)
+                    .expectingBody(containsCharSequence(onlyViaMigration))
+                    .fire();
+            putDefinition(TestConstants.API_V_2, thingId, JsonValue.of(THING_DEFINITION_URL).toString())
+                    .expectingHttpStatus(HttpStatus.BAD_REQUEST)
+                    .expectingBody(containsCharSequence(onlyViaMigration))
+                    .fire();
+            putThing(TestConstants.API_V_2, JsonFactory.newObject(getThing(TestConstants.API_V_2, thingId)
+                    .expectingHttpStatus(HttpStatus.OK)
+                    .fire()
+                    .asString())
+                    .setValue("definition", THING_DEFINITION_URL), JsonSchemaVersion.V_2)
+                    .expectingHttpStatus(HttpStatus.BAD_REQUEST)
+                    .expectingBody(containsCharSequence(onlyViaMigration))
+                    .fire();
+            putDefinition(TestConstants.API_V_2, thingId, JsonValue.of(definition).toString())
+                    .expectingHttpStatus(HttpStatus.NO_CONTENT)
+                    .fire();
+
+            postMigrateDefinition(thingId, JsonObject.newBuilder()
+                    .set(MigrateThingDefinition.JsonFields.JSON_THING_DEFINITION_URL, THING_DEFINITION_URL)
+                    .set(MigrateThingDefinition.JsonFields.JSON_MIGRATION_PAYLOAD, JsonObject.empty())
+                    .build()
+                    .toString(), false)
+                    .expectingHttpStatus(HttpStatus.OK)
+                    .fire();
+            getDefinition(TestConstants.API_V_2, thingId)
+                    .expectingBody(contains(JsonValue.of(THING_DEFINITION_URL)))
+                    .expectingHttpStatus(HttpStatus.OK)
+                    .fire();
+        } finally {
+            delete(configExisted ? dynamicConfigUrl : configUrl)
+                    .withDevopsAuth()
+                    .expectingHttpStatus(HttpStatus.NO_CONTENT)
+                    .fire();
+        }
+    }
+
+    private static ThingId createThingWithDefinition(final String definition) {
+        final ThingId thingId = ThingId.of(idGenerator().withRandomName());
+        putThingWithPolicy(TestConstants.API_V_2, ThingsModelFactory.newThingBuilder()
+                .setId(thingId)
+                .setDefinition(ThingsModelFactory.newDefinition(definition))
+                .build(), testPolicy, JsonSchemaVersion.V_2)
+                .expectingHttpStatus(HttpStatus.CREATED)
+                .fire();
+        return thingId;
     }
 
     private static Thing newThing(final ThingId thingId) {

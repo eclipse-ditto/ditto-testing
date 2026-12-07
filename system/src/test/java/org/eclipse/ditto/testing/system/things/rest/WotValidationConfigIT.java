@@ -158,6 +158,10 @@ public final class WotValidationConfigIT extends IntegrationTest {
         putAttribute(TestConstants.API_V_2, testThingId, "foo", "\"test\"")
                 .expectingHttpStatus(HttpStatus.BAD_REQUEST)
                 .fire();
+        deleteDefinition(TestConstants.API_V_2, testThingId)
+                .expectingHttpStatus(HttpStatus.BAD_REQUEST)
+                .expectingBody(containsCharSequence("Deleting the Thing's <definition> is not allowed"))
+                .fire();
     }
 
     @Test
@@ -246,6 +250,13 @@ public final class WotValidationConfigIT extends IntegrationTest {
                 .withDevopsAuth()
                 .expectingHttpStatus(HttpStatus.OK)
                 .expectingBody(contains(JsonFactory.newKey("dynamic-config")))
+                .fire();
+    }
+
+    @Test
+    public void test08_deleteModelDefinition_onlyLoggedInLogWarningMode() {
+        deleteDefinition(TestConstants.API_V_2, testThingId)
+                .expectingHttpStatus(HttpStatus.NO_CONTENT)
                 .fire();
     }
 

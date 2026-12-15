@@ -13,11 +13,15 @@
 package org.eclipse.ditto.testing.system.things.rest;
 
 import org.eclipse.ditto.base.model.common.HttpStatus;
+import org.eclipse.ditto.base.model.json.JsonSchemaVersion;
 import org.eclipse.ditto.json.JsonArray;
 import org.eclipse.ditto.json.JsonFactory;
+import org.eclipse.ditto.json.JsonObject;
+import org.eclipse.ditto.json.JsonPointer;
 import org.eclipse.ditto.testing.common.IntegrationTest;
 import org.eclipse.ditto.testing.common.TestConstants;
 import org.eclipse.ditto.things.model.FeatureDefinition;
+import org.eclipse.ditto.things.model.ThingId;
 import org.junit.Test;
 
 /**
@@ -26,6 +30,8 @@ import org.junit.Test;
 public final class FeatureDefinitionIT extends IntegrationTest {
 
     private static final String VALID_IDENTIFIER = "org.eclipse.ditto:awesomeness:42.0";
+    private static final String FLOOR_LAMP_MODEL =
+            "https://eclipse-ditto.github.io/ditto-examples/wot/models/floor-lamp-1.0.0.tm.jsonld";
 
     @Test
     public void putGetAndDeleteDefinitionApiV2() {
@@ -48,6 +54,49 @@ public final class FeatureDefinitionIT extends IntegrationTest {
     public void putMultipleDefinitionIdentifiersApiV2() {
         final String featureId = "multiple2";
         executePutMultipleDefinitionIdentifiers(TestConstants.API_V_2, featureId);
+    }
+
+    @Test
+    public void removingAModelDefinitionOfAFeatureIsRejectedApiV2() {
+        final int apiVersion = TestConstants.API_V_2;
+        final String featureId = "Spot1";
+        final String deletingDefinition = "Deleting the Feature <" + featureId + ">'s <definition> is not allowed";
+        final ThingId thingId = ThingId.of(idGenerator().withRandomName());
+        putThing(apiVersion, JsonFactory.newObjectBuilder()
+                .set("thingId", thingId.toString())
+                .set("definition", FLOOR_LAMP_MODEL)
+                .build(), JsonSchemaVersion.V_2)
+                .expectingHttpStatus(HttpStatus.CREATED)
+                .fire();
+        final JsonObject feature = JsonFactory.newObject(getFeature(apiVersion, thingId, featureId)
+                .expectingHttpStatus(HttpStatus.OK)
+                .fire()
+                .asString());
+
+        deleteDefinition(apiVersion, thingId, featureId)
+                .expectingHttpStatus(HttpStatus.BAD_REQUEST)
+                .expectingBody(containsCharSequence(deletingDefinition))
+                .fire();
+        putDefinition(apiVersion, thingId, featureId, "[\"" + VALID_IDENTIFIER + "\"]")
+                .expectingHttpStatus(HttpStatus.BAD_REQUEST)
+                .expectingBody(containsCharSequence(deletingDefinition))
+                .fire();
+        putFeature(apiVersion, thingId, featureId, feature.remove("definition").toString())
+                .expectingHttpStatus(HttpStatus.BAD_REQUEST)
+                .expectingBody(containsCharSequence(deletingDefinition))
+                .fire();
+        patchThing(thingId, JsonPointer.of("features/" + featureId + "/definition"), JsonFactory.nullLiteral())
+                .expectingHttpStatus(HttpStatus.BAD_REQUEST)
+                .expectingBody(containsCharSequence(deletingDefinition))
+                .fire();
+
+        getDefinition(apiVersion, thingId, featureId)
+                .expectingBody(contains(feature.getValue("definition").orElseThrow()))
+                .expectingHttpStatus(HttpStatus.OK)
+                .fire();
+        putFeature(apiVersion, thingId, featureId, feature.toString())
+                .expectingHttpStatus(HttpStatus.NO_CONTENT)
+                .fire();
     }
 
     private static void executePutGetAndDeleteDefinition(final int apiVersion, final CharSequence featureId) {

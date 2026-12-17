@@ -12,6 +12,7 @@
  */
 package org.eclipse.ditto.testing.system.things.rest;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.ditto.base.model.common.HttpStatus.CREATED;
 import static org.eclipse.ditto.base.model.common.HttpStatus.NOT_FOUND;
 import static org.eclipse.ditto.base.model.common.HttpStatus.NO_CONTENT;
@@ -24,10 +25,14 @@ import static org.eclipse.ditto.things.api.Permission.WRITE;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
 
 import org.eclipse.ditto.base.model.common.HttpStatus;
 import org.eclipse.ditto.base.model.json.JsonSchemaVersion;
 import org.eclipse.ditto.json.JsonArray;
+import org.eclipse.ditto.json.JsonFactory;
+import org.eclipse.ditto.json.JsonObject;
+import org.eclipse.ditto.policies.model.EffectedImports;
 import org.eclipse.ditto.policies.model.EffectedPermissions;
 import org.eclipse.ditto.policies.model.ImportableType;
 import org.eclipse.ditto.policies.model.Label;
@@ -54,8 +59,12 @@ import org.junit.Test;
  * <ul>
  *   <li>GET/PUT {@code /entries/{label}/namespaces}</li>
  * </ul>
+ * and for the {@code namespaces} of policy entries applying to policy commands, matched against the namespace of the
+ * policy.
  */
 public final class PolicyEntryNamespacesSubResourceIT extends IntegrationTest {
+
+    private static final String OTHER_NAMESPACE = "com.acme";
 
     private PolicyId policyId;
     private Subject defaultSubject;
@@ -230,6 +239,142 @@ public final class PolicyEntryNamespacesSubResourceIT extends IntegrationTest {
                 .fire();
     }
 
+    @Test
+    public void entryForOtherNamespaceGrantsNothingOnPolicy() {
+        putPolicy(policyWithSubject2Entry(policyId, List.of(OTHER_NAMESPACE), READ, WRITE))
+                .expectingHttpStatus(HttpStatus.CREATED)
+                .fire();
+
+        getPolicy(policyId)
+                .withConfiguredAuth(serviceEnv.getTestingContext2())
+                .expectingHttpStatus(HttpStatus.NOT_FOUND)
+                .fire();
+        putPolicyEntry(policyId, entryOf("ADDED_BY_USER2", subject2, List.of(), "policy:", READ, WRITE))
+                .withConfiguredAuth(serviceEnv.getTestingContext2())
+                .expectingHttpStatus(HttpStatus.NOT_FOUND)
+                .fire();
+    }
+
+    @Test
+    public void entryForNamespaceOfPolicyGrantsOnPolicy() {
+        putPolicy(policyWithSubject2Entry(policyId, List.of(OTHER_NAMESPACE, policyId.getNamespace()), READ))
+                .expectingHttpStatus(HttpStatus.CREATED)
+                .fire();
+
+        getPolicy(policyId)
+                .withConfiguredAuth(serviceEnv.getTestingContext2())
+                .expectingHttpStatus(HttpStatus.OK)
+                .fire();
+    }
+
+    @Test
+    public void importedEntryForNamespaceOfSourceGrantsNothingOnImportingPolicyInOtherNamespace() {
+        final PolicyId sourceId = randomPolicyId(OTHER_NAMESPACE);
+        putPolicy(Policy.newBuilder(sourceId)
+                .set(ownerEntry(ImportableType.NEVER))
+                .set(entryOf("SHARED", subject2, List.of(OTHER_NAMESPACE), "policy:", READ))
+                .build())
+                .expectingHttpStatus(HttpStatus.CREATED)
+                .fire();
+        final PolicyId importingId = randomPolicyId(policyId.getNamespace());
+        putPolicy(Policy.newBuilder(importingId)
+                .set(ownerEntry())
+                .setPolicyImport(PoliciesModelFactory.newPolicyImport(sourceId,
+                        EffectedImports.newInstance(Collections.emptyList())))
+                .build())
+                .expectingHttpStatus(HttpStatus.CREATED)
+                .fire();
+
+        getPolicy(sourceId)
+                .withConfiguredAuth(serviceEnv.getTestingContext2())
+                .expectingHttpStatus(HttpStatus.OK)
+                .fire();
+        getPolicy(importingId)
+                .withConfiguredAuth(serviceEnv.getTestingContext2())
+                .expectingHttpStatus(HttpStatus.NOT_FOUND)
+                .fire();
+    }
+
+    @Test
+    public void createThingNeedsPolicyReadFromEntryForNamespaceOfPolicy() {
+        putPolicy(Policy.newBuilder(policyId)
+                .set(ownerEntry())
+                .set(PoliciesModelFactory.newPolicyEntry(Label.of("THING_CREATOR"),
+                        PoliciesModelFactory.newSubjects(subject2),
+                        PoliciesModelFactory.newResources(
+                                resource("policy:", READ),
+                                resource("thing:", READ, WRITE)),
+                        List.of(OTHER_NAMESPACE), ImportableType.IMPLICIT, Collections.emptySet()))
+                .build())
+                .expectingHttpStatus(HttpStatus.CREATED)
+                .fire();
+        final ThingId thingId = ThingId.of(OTHER_NAMESPACE, UUID.randomUUID().toString());
+
+        putThingAsSubject2(thingId, policyId)
+                .expectingHttpStatus(HttpStatus.NOT_FOUND)
+                .expectingErrorCode("policies:policy.notfound")
+                .fire();
+
+        putPolicyEntry(policyId,
+                entryOf("POLICY_READER", subject2, List.of(policyId.getNamespace()), "policy:", READ))
+                .expectingHttpStatus(HttpStatus.CREATED)
+                .fire();
+
+        putThingAsSubject2(thingId, policyId)
+                .expectingHttpStatus(HttpStatus.CREATED)
+                .fire();
+    }
+
+    @Test
+    public void restrictingOnlyAdminEntryToOtherNamespaceIsRejected() {
+        putPolicy(Policy.newBuilder(policyId).set(ownerEntry()).build())
+                .expectingHttpStatus(HttpStatus.CREATED)
+                .fire();
+
+        putPolicyEntryNamespaces(policyId, "OWNER", JsonArray.newBuilder().add(OTHER_NAMESPACE).build())
+                .expectingHttpStatus(HttpStatus.FORBIDDEN)
+                .expectingErrorCode("policies:entry.modificationinvalid")
+                .fire();
+
+        getPolicy(policyId)
+                .expectingHttpStatus(HttpStatus.OK)
+                .fire();
+    }
+
+    @Test
+    public void resolvedViewOmitsImportedEntriesOfSourceReadableOnlyThroughEntryForOtherNamespace() {
+        final PolicyId sourceId = randomPolicyId(OTHER_NAMESPACE);
+        putPolicy(Policy.newBuilder(sourceId)
+                .set(ownerEntry(ImportableType.NEVER))
+                .set(entryOf("SOURCE_READER", subject2, List.of(policyId.getNamespace()), ImportableType.NEVER,
+                        "policy:", READ))
+                .set(entryOf("SECRET", defaultSubject, List.of(), "thing:", READ))
+                .build())
+                .expectingHttpStatus(HttpStatus.CREATED)
+                .fire();
+        final PolicyId importingId = randomPolicyId(policyId.getNamespace());
+        putPolicy(Policy.newBuilder(importingId)
+                .set(ownerEntry())
+                .set(entryOf("VIEWER", subject2, List.of(), "policy:", READ))
+                .setPolicyImport(PoliciesModelFactory.newPolicyImport(sourceId,
+                        EffectedImports.newInstance(Collections.emptyList())))
+                .build())
+                .expectingHttpStatus(HttpStatus.CREATED)
+                .fire();
+
+        final JsonObject resolved = JsonFactory.newObject(getPolicy(importingId)
+                .withParam("policy-view", "resolved")
+                .withConfiguredAuth(serviceEnv.getTestingContext2())
+                .expectingHttpStatus(HttpStatus.OK)
+                .fire()
+                .body()
+                .asString());
+
+        final JsonObject entries = resolved.getValue("entries").orElseThrow().asObject();
+        assertThat(entries.contains("VIEWER")).isTrue();
+        assertThat(entries.getKeys()).noneMatch(key -> key.toString().startsWith("imported-"));
+    }
+
     // --- Helper methods for building policies ---
 
     private Policy buildPolicyWithNamespaceScopedEntry(final PolicyId policyId,
@@ -271,6 +416,57 @@ public final class PolicyEntryNamespacesSubResourceIT extends IntegrationTest {
                 .setSubject(subject2)
                 .setGrantedPermissions(thingResource("/"), READ)
                 .build();
+    }
+
+    private Policy policyWithSubject2Entry(final PolicyId policyId, final List<String> namespaces,
+            final String... permissions) {
+
+        return Policy.newBuilder(policyId)
+                .set(ownerEntry())
+                .set(entryOf("USER2", subject2, namespaces, "policy:", permissions))
+                .build();
+    }
+
+    private PolicyEntry ownerEntry() {
+        return ownerEntry(ImportableType.IMPLICIT);
+    }
+
+    private PolicyEntry ownerEntry(final ImportableType importableType) {
+        return PoliciesModelFactory.newPolicyEntry(Label.of("OWNER"),
+                PoliciesModelFactory.newSubjects(defaultSubject),
+                PoliciesModelFactory.newResources(resource("policy:", READ, WRITE), resource("thing:", READ, WRITE)),
+                List.of(), importableType, Collections.emptySet());
+    }
+
+    private static PolicyEntry entryOf(final String label, final Subject subject, final List<String> namespaces,
+            final String resourceType, final String... permissions) {
+
+        return entryOf(label, subject, namespaces, ImportableType.IMPLICIT, resourceType, permissions);
+    }
+
+    private static PolicyEntry entryOf(final String label, final Subject subject, final List<String> namespaces,
+            final ImportableType importableType, final String resourceType, final String... permissions) {
+
+        return PoliciesModelFactory.newPolicyEntry(Label.of(label),
+                PoliciesModelFactory.newSubjects(subject),
+                PoliciesModelFactory.newResources(resource(resourceType, permissions)),
+                namespaces, importableType, Collections.emptySet());
+    }
+
+    private static Resource resource(final String resourceType, final String... permissions) {
+        return Resource.newInstance(ResourceKey.newInstance(resourceType),
+                EffectedPermissions.newInstance(PoliciesModelFactory.newPermissions(List.of(permissions)),
+                        Permissions.none()));
+    }
+
+    private static PolicyId randomPolicyId(final String namespace) {
+        return PolicyId.of(namespace, UUID.randomUUID().toString());
+    }
+
+    private PutMatcher putThingAsSubject2(final ThingId thingId, final PolicyId policyId) {
+        return putThing(TestConstants.API_V_2, Thing.newBuilder().setId(thingId).setPolicyId(policyId).build(),
+                JsonSchemaVersion.V_2)
+                .withConfiguredAuth(serviceEnv.getTestingContext2());
     }
 
     // --- Helper methods for sub-resource HTTP operations ---

@@ -375,6 +375,89 @@ public final class PolicyEntryNamespacesSubResourceIT extends IntegrationTest {
         assertThat(entries.getKeys()).noneMatch(key -> key.toString().startsWith("imported-"));
     }
 
+    @Test
+    public void checkPermissionsOnPolicyIgnoresEntryForOtherNamespace() {
+        putPolicy(Policy.newBuilder(policyId)
+                .set(ownerEntry())
+                .set(PoliciesModelFactory.newPolicyEntry(Label.of("SCOPED_ADMIN"),
+                        PoliciesModelFactory.newSubjects(subject2),
+                        PoliciesModelFactory.newResources(resource("policy:", READ, WRITE), resource("thing:", READ)),
+                        List.of(OTHER_NAMESPACE), ImportableType.IMPLICIT, Collections.emptySet()))
+                .build())
+                .expectingHttpStatus(CREATED)
+                .fire();
+        final ThingId thingId = ThingId.of(OTHER_NAMESPACE, UUID.randomUUID().toString());
+        putThing(TestConstants.API_V_2, Thing.newBuilder().setId(thingId).setPolicyId(policyId).build(),
+                JsonSchemaVersion.V_2)
+                .expectingHttpStatus(CREATED)
+                .fire();
+        final String request = JsonObject.newBuilder()
+                .set("policyWrite", permissionCheck("policy:/", policyId.toString(), WRITE))
+                .set("thingRead", permissionCheck("thing:/", thingId.toString(), READ))
+                .build()
+                .toString();
+
+        postCheckPermissions(request)
+                .withConfiguredAuth(serviceEnv.getTestingContext2())
+                .expectingHttpStatus(OK)
+                .expectingBody(containsOnly(JsonObject.newBuilder()
+                        .set("policyWrite", false)
+                        .set("thingRead", true)
+                        .build()))
+                .fire();
+        postCheckPermissions(request)
+                .expectingHttpStatus(OK)
+                .expectingBody(containsOnly(JsonObject.newBuilder()
+                        .set("policyWrite", true)
+                        .set("thingRead", true)
+                        .build()))
+                .fire();
+    }
+
+    @Test
+    public void referencingEntryForOtherNamespaceFromOnlyAdminEntryIsRejected() {
+        putPolicy(Policy.newBuilder(policyId)
+                .set(ownerEntry())
+                .set(entryOf("TEMPLATE", subject2, List.of(OTHER_NAMESPACE), "thing:", READ))
+                .build())
+                .expectingHttpStatus(CREATED)
+                .fire();
+
+        put(dittoUrl(TestConstants.API_V_2,
+                ResourcePathBuilder.forPolicy(policyId).policyEntry("OWNER") + "/references"),
+                "[{\"entry\":\"TEMPLATE\"}]")
+                .expectingHttpStatus(HttpStatus.FORBIDDEN)
+                .expectingErrorCode("policies:entry.modificationinvalid")
+                .fire();
+
+        getPolicy(policyId)
+                .expectingHttpStatus(OK)
+                .fire();
+    }
+
+    @Test
+    public void revokeInEntryForOtherNamespaceDoesNotRestrictPolicy() {
+        putPolicy(Policy.newBuilder(policyId)
+                .set(ownerEntry())
+                .set(entryOf("SECRET", defaultSubject, List.of(), "thing:", READ))
+                .set(entryOf("VIEWER", subject2, List.of(), "policy:", READ))
+                .set(PoliciesModelFactory.newPolicyEntry(Label.of("REVOKER"),
+                        PoliciesModelFactory.newSubjects(subject2),
+                        PoliciesModelFactory.newResources(Resource.newInstance(
+                                ResourceKey.newInstance("policy:/entries/SECRET"),
+                                EffectedPermissions.newInstance(Permissions.none(),
+                                        PoliciesModelFactory.newPermissions(READ)))),
+                        List.of(OTHER_NAMESPACE), ImportableType.IMPLICIT, Collections.emptySet()))
+                .build())
+                .expectingHttpStatus(CREATED)
+                .fire();
+
+        getPolicyEntry(policyId, "SECRET")
+                .withConfiguredAuth(serviceEnv.getTestingContext2())
+                .expectingHttpStatus(OK)
+                .fire();
+    }
+
     // --- Helper methods for building policies ---
 
     private Policy buildPolicyWithNamespaceScopedEntry(final PolicyId policyId,
@@ -467,6 +550,16 @@ public final class PolicyEntryNamespacesSubResourceIT extends IntegrationTest {
         return putThing(TestConstants.API_V_2, Thing.newBuilder().setId(thingId).setPolicyId(policyId).build(),
                 JsonSchemaVersion.V_2)
                 .withConfiguredAuth(serviceEnv.getTestingContext2());
+    }
+
+    private static JsonObject permissionCheck(final String resource, final String entityId,
+            final String permission) {
+
+        return JsonObject.newBuilder()
+                .set("resource", resource)
+                .set("entityId", entityId)
+                .set("hasPermissions", JsonArray.newBuilder().add(permission).build())
+                .build();
     }
 
     // --- Helper methods for sub-resource HTTP operations ---
